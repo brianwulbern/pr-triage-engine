@@ -61,9 +61,19 @@ _LGTM_RE = re.compile(
 # 3.0.64: also an LGTM on its own line (#1234), and only words that put a condition on the
 # sign-off hold it back; evidence such as "failed on every base run" doesn't (#1234, #1234).
 _FIRST_SENTENCE_RE = re.compile(r"(.+?(?:[.!]|(?=\n)))\s+(.+)$", re.DOTALL)
+# 3.1.18: "pending" holds an LGTM back only as a condition ("pending CI", "is pending"), not
+# as an adjective ("the master-only pending, notification and review tests", dev-u on
+# #1234).
+_PENDING = (r"\bpending(?=\s+(?:the|a|an|your|ci|review|approval|merge|merging|fix|tests?|"
+            r"results?|confirmation|green)\b)|\b(?:is|are)\s+pending\b|\bpending\s*$")
 _HEDGE_RE = re.compile(
-    r"\?|\b(?:once|if|when|until|unless|but|however|though|although|pending|still|needs?|"
-    r"needed|should|must|please|wait)\b", re.IGNORECASE)
+    r"\?|\b(?:once|if|when|until|unless|but|however|though|although|still|needs?|"
+    r"needed|should|must|please|wait)\b|" + _PENDING, re.IGNORECASE)
+# 3.1.16: "LGTM, <explanation>" in one sentence (dev-w on #1234-#1234).
+# 3.1.18: also "LGTM: <explanation>" and "LGTM on <sha>: <explanation>" (dev-v on #1234).
+_COMMA_RE = re.compile(r"[,:]\s+")
+_ON_SHA_RE = re.compile(r"^((?:lgtm|looks good(?: to me)?))\s+(?:on|at|for)\s+`?[0-9a-f]{7,40}`?(?=[\s,.:!]|$)",
+                        re.IGNORECASE)
 
 
 def is_ai_resolved(labels: Optional[Iterable[str]]) -> bool:
@@ -76,11 +86,15 @@ def is_lgtm(body: Optional[str]) -> bool:
     text = "".join(ch for ch in body if ord(ch) < 0x2000)   # drop emoji
     text = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith(">")).strip()
     text = _GREETING_RE.sub("", text, count=1)
+    text = _ON_SHA_RE.sub(r"\1", text, count=1)
     if _LGTM_RE.match(text):
         return True
     m = _FIRST_SENTENCE_RE.match(text)
     if m and _LGTM_RE.match(m.group(1)) and not _HEDGE_RE.search(_plain(m.group(2))):
         return True
+    for c in _COMMA_RE.finditer(text[:80]):
+        if _LGTM_RE.match(text[:c.start()]) and not _HEDGE_RE.search(_plain(text[c.end():])):
+            return True
     return _closing_lgtm(text)
 
 
@@ -880,7 +894,11 @@ def double_agent_relayout(c: Dict[str, List[Tuple[str, str, str, Dict[str, Any]]
 def double_agent_step(c: Dict[str, List[Tuple[str, str, str, Dict[str, Any]]]],
                       token: Optional[str]) -> List[Tuple[str, str, str, Dict[str, Any], Dict[str, Any]]]:
     """3.1.0: two models review each held resolution once per head (double_agent.py); the
-    verdicts print on every board and post on --apply. Never touches the hold."""
+    verdicts print on every board and post on --apply. Never touches the hold.
+    3.1.16: at most DOUBLE_AGENT_MAX_PER_BOARD pulls that need the models per board, taken in
+    turn so the next boards reach the rest; cached reviews and siblings with the same
+    resolution take no slot, a head CI couldn't compile isn't reviewed, and a pull whose last
+    review got no answer waits at the back."""
     import concurrent.futures as cf
     from . import local_clone as rfc
     root = rfc.portal_root()
@@ -889,31 +907,68 @@ def double_agent_step(c: Dict[str, List[Tuple[str, str, str, Dict[str, Any]]]],
     rows = [row for k in _DA_KINDS for row in c[k]
             if row[3].get("head") and row[3].get("open", True)
             and row[3]["head"] not in (row[3].get("da_heads") or set())]
-    rows = sorted(rows, key=lambda x: int(x[2]))[:config.DOUBLE_AGENT_MAX_PER_BOARD]
+    broken = [row for row in rows if row[3].get("build") == "failed"]
+    if broken:
+        print(f"    🕵 not reviewed, CI found a compile problem at the head: "
+              + ", ".join(f"#{r[2]}" for r in sorted(broken, key=lambda x: int(x[2]))))
+    failed = double_agent.failed_heads()
+    rows = sorted((row for row in rows if row[3].get("build") != "failed"),
+                  key=lambda x: (failed.get(x[2]) == x[3]["head"], int(x[2])))
     if not rows:
         return []
 
-    def one(row: Tuple[str, str, str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def prep(row: Tuple[str, str, str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         o, r, num, st = row
         if not double_agent.ensure_local(root, o, r, num, st["head"]):
             return None
         body, origin = resolution_body(o, r, st.get("body") or "", token)
-        return double_agent.review(num, st["head"], st.get("base") or "", st.get("title") or "",
-                                   body, st.get("commits") or [], root, origin)
+        return double_agent.prepare(num, st["head"], st.get("base") or "",
+                                    st.get("title") or "", body, st.get("commits") or [],
+                                    root, origin)
 
-    with cf.ThreadPoolExecutor(config.DOUBLE_AGENT_CONCURRENCY) as ex:
-        got = list(ex.map(one, rows))
+    cap, n = config.DOUBLE_AGENT_MAX_PER_BOARD, config.DOUBLE_AGENT_CONCURRENCY
+    preps: List[Tuple[Tuple[str, str, str, Dict[str, Any]], Optional[Dict[str, Any]]]] = []
+    keys: List[Any] = []
+    i = 0
+    with cf.ThreadPoolExecutor(n) as ex:
+        while i < len(rows) and len(keys) < cap:
+            chunk = rows[i:i + n]
+            for row, p in zip(chunk, ex.map(prep, chunk)):
+                if p and "prompt" in p:
+                    p["slot"] = p.get("key") or ("pull", row[2])
+                    if p["slot"] not in keys:
+                        if len(keys) >= cap:
+                            break
+                        keys.append(p["slot"])
+                preps.append((row, p))
+                i += 1
+        asked = [p for _row, p in preps if p and "prompt" in p]
+        firsts = {}
+        for p in asked:
+            firsts.setdefault(p["slot"], p)
+        done = dict(zip(firsts, ex.map(lambda p: double_agent.finish(p, root), firsts.values())))
     out = []
-    for row, rec in zip(rows, got):
+    for row, p in preps:
+        rec = None
+        if p and "prompt" in p:
+            first = done.get(p["slot"])
+            rec = first if firsts[p["slot"]] is p else (first and double_agent.adopt(p, first))
+        elif p:
+            rec = p["rec"]
         if not rec:
             print(f"    🕵 #{row[2]}  double agent: no review (no backport-bot section on this pull or "
                   f"the pulls it resends, or a model gave no answer)")
             continue
         flag = " + compile label" if row[3].get("compile_label") else ""
         via = f", via #{rec['origin']}'s backport-bot section" if rec.get("origin") else ""
+        sib = f", same resolution as #{rec['sibling_of']}" if rec.get("sibling_of") else ""
         print(f"    🕵 #{row[2]}  double agent: "
-              f"{double_agent.summary(rec, row[3].get('build'))}{via}{flag}")
+              f"{double_agent.summary(rec, row[3].get('build'))}{via}{sib}{flag}")
         out.append(row + (rec,))
+    rest = rows[i:]
+    if firsts or rest:
+        nxt = f" (next: #{rest[0][2]})" if rest else ""
+        print(f"    🕵 {len(firsts)} reviewed this board, {len(rest)} waiting{nxt}")
     return out
 
 

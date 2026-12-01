@@ -278,19 +278,88 @@ def _ask(model: str, prompt: str, root: str) -> Dict[str, Any]:
             "cost": env.get("total_cost_usd")}
 
 
-def review(num: str, head: str, base: str, title: str, body: str,
-           commits: List[Dict[str, Any]], root: str,
-           origin: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Both verdicts for `num` at `head`, cached on disk per head. None when there is no
-    evidence to review or a model gave no usable answer (nothing is cached then). `body` is
-    the resent pull's own body when `origin` is set."""
-    path = os.path.join(_dir(), f"{num}-{head[:12]}-v{PROMPT_VERSION}.json")
-    if os.path.exists(path):
-        try:
-            with open(path) as fh:
-                return json.load(fh)
-        except (OSError, ValueError):
-            pass
+def _path(num: str, head: str) -> str:
+    return os.path.join(_dir(), f"{num}-{head[:12]}-v{PROMPT_VERSION}.json")
+
+
+def _load(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _save(path: str, data: Any) -> None:
+    try:
+        with open(path, "w") as fh:
+            json.dump(data, fh, indent=1)
+    except OSError:
+        pass
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def resolution_key(secs: List[Dict[str, Any]], root: str) -> Optional[str]:
+    """3.1.16: the same master picks resolved with the same added and removed lines, whatever
+    the branch, line numbers or pull. Same-ticket siblings (#1234-#1234) share one review."""
+    import hashlib
+    parts = []
+    for s in secs:
+        if not s.get("pick"):
+            return None
+        for f in s["files"]:
+            diff = _git(root, "diff", f"{s['pick']}^", s["pick"], "--", f) or ""
+            parts.append([s["master"], f, [ln for ln in diff.splitlines()
+                                           if ln[:1] in "+-" and ln[:4] not in ("+++ ", "--- ")]])
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest() if parts else None
+
+
+def _siblings_path() -> str:
+    return os.path.join(_dir(), f"siblings-v{PROMPT_VERSION}.json")
+
+
+def _failed_path() -> str:
+    return os.path.join(_dir(), "failed.json")
+
+
+def failed_heads() -> Dict[str, str]:
+    """3.1.16: pulls whose last review got no usable answer, by number to head; they go to the
+    back of the queue so one bad pull doesn't take a slot every board."""
+    got = _load(_failed_path())
+    return got if isinstance(got, dict) else {}
+
+
+def _mark_failed(num: str, head: str, failed: bool) -> None:
+    got = failed_heads()
+    if failed:
+        got[num] = head
+    else:
+        got.pop(num, None)
+    _save(_failed_path(), got)
+
+
+def adopt(prep: Dict[str, Any], rec: Dict[str, Any]) -> Dict[str, Any]:
+    """`rec` from a sibling with the same resolution, recorded for this pull and head."""
+    new = {k: v for k, v in rec.items() if k not in ("origin", "sibling_of")}
+    new.update(pr=prep["num"], head=prep["head"], base=prep["base"], at=_now(),
+               sibling_of=rec.get("sibling_of") or rec["pr"],
+               **({"origin": prep["origin"]} if prep.get("origin") else {}))
+    _save(_path(prep["num"], prep["head"]), new)
+    return new
+
+
+def prepare(num: str, head: str, base: str, title: str, body: str,
+            commits: List[Dict[str, Any]], root: str,
+            origin: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Everything short of asking the models. {"rec"} when the head is already reviewed or a
+    sibling's review carries over, {"prompt", "key", ...} when the models must be asked, None
+    when there is no evidence to review."""
+    rec = _load(_path(num, head))
+    if rec:
+        return {"rec": rec}
     secs = sections(body)
     if not secs:
         return None
@@ -298,17 +367,47 @@ def review(num: str, head: str, base: str, title: str, body: str,
     ev = bundle(num, base, title, secs, root, commits, origin)
     if not ev:
         return None
-    prompt = INSTR.replace("{REF}", head).replace("{BASE}", base) + ev
+    prep = {"num": num, "head": head, "base": base, "origin": origin,
+            "key": resolution_key(secs, root),
+            "prompt": INSTR.replace("{REF}", head).replace("{BASE}", base) + ev}
+    known = (_load(_siblings_path()) or {}).get(prep["key"]) if prep["key"] else None
+    sib = _load(known) if known else None
+    if sib and sib.get("pr") != num:
+        return {"rec": adopt(prep, sib)}
+    return prep
+
+
+def finish(prep: Dict[str, Any], root: str) -> Optional[Dict[str, Any]]:
+    """Both verdicts for a prepared pull, cached on disk per head. None when a model gave no
+    usable answer (nothing is cached then, and the pull goes to the back of the queue)."""
     with cf.ThreadPoolExecutor(len(config.DOUBLE_AGENT_MODELS)) as ex:
-        got = list(ex.map(lambda m: _ask(m[1], prompt, root), config.DOUBLE_AGENT_MODELS))
+        got = list(ex.map(lambda m: _ask(m[1], prep["prompt"], root), config.DOUBLE_AGENT_MODELS))
     if not all(g["answer"] for g in got):
+        _mark_failed(prep["num"], prep["head"], True)
         return None
-    rec = {"pr": num, "head": head, "base": base, **({"origin": origin} if origin else {}),
-           "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    origin = prep.get("origin")
+    rec = {"pr": prep["num"], "head": prep["head"], "base": prep["base"],
+           **({"origin": origin} if origin else {}), "at": _now(),
            "reviews": [dict(g, name=n) for g, (n, _m) in zip(got, config.DOUBLE_AGENT_MODELS)]}
-    with open(path, "w") as fh:
-        json.dump(rec, fh, indent=1)
+    path = _path(prep["num"], prep["head"])
+    _save(path, rec)
+    _mark_failed(prep["num"], prep["head"], False)
+    if prep.get("key"):
+        index = _load(_siblings_path()) or {}
+        index[prep["key"]] = path
+        _save(_siblings_path(), index)
     return rec
+
+
+def review(num: str, head: str, base: str, title: str, body: str,
+           commits: List[Dict[str, Any]], root: str,
+           origin: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Both verdicts for `num` at `head`. None when there is no evidence to review or a model
+    gave no usable answer. `body` is the resent pull's own body when `origin` is set."""
+    prep = prepare(num, head, base, title, body, commits, root, origin)
+    if not prep:
+        return None
+    return prep.get("rec") or finish(prep, root)
 
 
 def both_pass(rec: Dict[str, Any]) -> bool:
@@ -446,7 +545,8 @@ def ledger(rec: Dict[str, Any], compile_label: bool, build: Optional[str] = None
     row = {"pr": rec["pr"], "head": rec["head"], "base": rec["base"], "at": rec["at"],
            "verdicts": {r["name"]: (r["answer"] or {}).get("verdict") for r in rec["reviews"]},
            "both_pass": both_pass(rec), "compile_label": compile_label, "build": build,
-           **({"origin": rec["origin"]} if rec.get("origin") else {})}
+           **({"origin": rec["origin"]} if rec.get("origin") else {}),
+           **({"sibling_of": rec["sibling_of"]} if rec.get("sibling_of") else {})}
     try:
         with open(os.path.join(_dir(), "ledger.jsonl"), "a") as fh:
             fh.write(json.dumps(row) + "\n")

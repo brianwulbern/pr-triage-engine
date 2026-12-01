@@ -188,7 +188,7 @@ class Board(unittest.TestCase):
         with mock.patch("prtriage.local_clone.portal_root", return_value="/r"), \
                 mock.patch.object(D, "enabled", return_value=True), \
                 mock.patch.object(D, "ensure_local", return_value=True), \
-                mock.patch.object(D, "review", return_value=rec or _rec(PASS, PASS)) as rv:
+                mock.patch.object(D, "prepare", return_value={"rec": rec or _rec(PASS, PASS)}) as rv:
             return A.double_agent_step(c, "t"), rv
 
     def test_held_pulls_are_reviewed(self):
@@ -211,7 +211,7 @@ class Board(unittest.TestCase):
 
     def test_off_without_a_local_clone(self):
         with mock.patch("prtriage.local_clone.portal_root", return_value=None), \
-                mock.patch.object(D, "review") as rv:
+                mock.patch.object(D, "prepare") as rv:
             self.assertEqual(A.double_agent_step(self._classes(
                 waiting=[("product", "r", "1", _st())]), "t"), [])
         rv.assert_not_called()
