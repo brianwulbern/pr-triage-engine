@@ -73,6 +73,34 @@ AI_CONFLICT_SIGNOFF_LABEL = "ai-resolution-signed-off"
 AI_COMPILE_FAILURE_LABEL = "ai-resolution-compile-failure"
 # A shared release account may sign off; other bots can't.
 AI_SIGNOFF_SHARED_LOGINS = frozenset({"product-release"})
+
+# People who are out: a hold or reminder skips them and asks the master change's reviewer
+# instead. AWAY_LOGINS="login=YYYY-MM-DD,..." adds or overrides.
+AWAY: dict = {}
+# The release team forwards pulls; a hold never asks them to sign off.
+AI_ASK_NEVER_LOGINS = ("bob",)
+
+
+def away() -> dict:
+    out = {k.lower(): v for k, v in AWAY.items()}
+    for part in os.environ.get("AWAY_LOGINS", "").split(","):
+        login, _, until = part.partition("=")
+        if login.strip():
+            out[login.strip().lower()] = until.strip()
+    return out
+
+
+def away_until(login: str, today=None):
+    """The return date (YYYY-MM-DD) while `login` is away on `today`, else None."""
+    import datetime
+    until = away().get((login or "").lower())
+    if not until:
+        return None
+    today = today or datetime.date.today()
+    try:
+        return until if today <= datetime.date.fromisoformat(until) else None
+    except ValueError:
+        return None
 AI_REVIEW_REMIND_WORKDAYS = 2
 # A team can route these reviews to one person: a pull that changes a path CODEOWNERS gives the
 # team, or whose commit author is on it, asks only this reviewer.

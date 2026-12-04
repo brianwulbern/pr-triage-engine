@@ -52,7 +52,9 @@ _LGTM_RE = re.compile(
     r"(?:no\s+(?:[\w-]+\s+){0,3}(?:issues?|problems?|concerns?)[\s,.;:]*)?"
     r"(?:(?:i\s+)?(?:tested|checked|reviewed|verified)\s+(?:this|it|the\s+(?:resolution|changes?|pull|pr))"
     r"(?:\s+locally)?(?:\s+too)?[\s,]*(?:and\s+)?)?"
-    r"(?:lgtm|(?:(?:all|it|everything|this(?:\s+(?:one|pr|pull))?|(?:the\s+)?(?:changes?|"
+    r"(?:(?:(?:all|it|everything|this(?:\s+(?:one|pr|pull))?|(?:the\s+)?(?:changes?|"
+    r"resolution|code|fix|diff))\s+(?:is|are|looks?)\s+)?lgtm"
+    r"|(?:(?:all|it|everything|this(?:\s+(?:one|pr|pull))?|(?:the\s+)?(?:changes?|"
     r"resolution|code|fix|diff))\s+)?looks?\s+good(?:\s+to\s+me)?)"
     r"[\s,.!:]*(?:(?:thanks|thank you|ty)[\s.!]*)?$",
     re.IGNORECASE)
@@ -102,6 +104,8 @@ _THANKS_RE = re.compile(r"^(?:thanks|thank you|ty)\b", re.IGNORECASE)
 _REQUEST_RE = re.compile(
     r"\?|\b(?:please|must|should|needs?\s+to|once|until|unless|wait|pending|"
     r"before\s+(?:merging|landing|forwarding))\b", re.IGNORECASE)
+_EVIDENCE_SHOULD_RE = re.compile(
+    r"\b(?:what|as)\s+(?:\w+\s+){0,2}should(?=\s*(?:[.,;:!)]|$))", re.IGNORECASE | re.MULTILINE)
 
 
 def _closing_lgtm(text: str) -> bool:
@@ -110,7 +114,7 @@ def _closing_lgtm(text: str) -> bool:
         paras.pop()
     if len(paras) < 2 or not _LGTM_RE.match(paras[-1]):
         return False
-    return not _REQUEST_RE.search(_plain("\n".join(paras)))
+    return not _REQUEST_RE.search(_EVIDENCE_SHOULD_RE.sub("", _plain("\n".join(paras))))
 
 
 def _plain(text: str) -> str:
@@ -470,19 +474,29 @@ def pull_state(owner: str, repo: str, num: str, token: Optional[str]) -> Dict[st
     st["reminded_at"] = max([a for a in reminders if a], default="")
     mine = sorted((c for c in comments if ours(c, _MARKER) or ours(c, _REMIND_MARKER)),
                   key=lambda c: c.get("created_at") or "")
+    st["asked"] = []
+    for c in reversed(mine):
+        st["asked"] = [a for a in asked_in(c.get("body")) if askable(a, viewer)]
+        if st["asked"]:
+            break
+    authors_l = {a.lower() for a in st["authors"]}
+    reasks = [c.get("created_at") or "" for c in mine if ours(c, _MARKER)
+              and {a.lower() for a in asked_in(c.get("body")) if askable(a, viewer)} - authors_l]
     if mine:
         last = mine[-1].get("created_at") or ""
-        tags = {f"@{a.lower()}" for a in st["authors"]}
+        tags = {f"@{a.lower()}" for a in st["authors"] + st["asked"]}
         followed = any(((c.get("user") or {}).get("login") or "").lower() == viewer.lower()
                        and (c.get("created_at") or "") > last
                        and any(t in (c.get("body") or "").lower() for t in tags)
                        for c in comments)
         m = _POINTER_RE.search(mine[-1].get("body") or "")
         st["pointer"] = m.group(1) if m and not followed else None
-    st["replied"] = author_reply(comments, reviews, st["authors"], st["asked_at"])
+    if reasks:
+        st["asked_at"] = max([st["asked_at"]] + reasks)
+    st["replied"] = author_reply(comments, reviews, st["authors"] + st["asked"], st["asked_at"])
     st["requests"] = review_requests(pull, events, reviews, st["authors"])
     requested = [at for at in (st["requests"].get("asked") or {}).values() if at]
-    if requested:
+    if requested and not reasks:
         st["asked_at"] = min([st["asked_at"]] + requested if st["asked_at"] else requested)
     opener = (pull.get("user") or {}).get("login") or ""
     excluded = [viewer] + ([] if opener.lower() in {x.lower() for x in st["authors"]} else [opener])
@@ -567,8 +581,74 @@ def _mentions(authors: List[str]) -> str:
     return " ".join(f"@{a}" for a in authors)
 
 
+_LOGIN_TOKEN = r"`?@?[\w-]+`?"
+_ASKED_RE = re.compile(rf"^(?:Asked|Reminded)\s+({_LOGIN_TOKEN}(?:(?:\s*,\s*|\s+and\s+)"
+                       rf"{_LOGIN_TOKEN})*)\s+on\s+#\d+")
+_LEAD_RE = re.compile(r"^(?:(?:hi|hello|hey)\b[\s,!]*)?((?:`?@[\w-]+`?(?:[\s,:]+|$)(?:and\s+)?)+)",
+                      re.IGNORECASE)
+_NOT_LOGINS = {"the", "them", "you", "everyone", "authors"}
+
+
+def asked_in(body: Optional[str]) -> List[str]:
+    """3.1.20: the people a hold or reminder comment asks: "Hi @dev-x, ...", "@dev-x the backport bot's model ...",
+    or "Asked X on #N for this pull too" (also hand-written ones, #1234 and #1234)."""
+    text = "\n".join(ln for ln in (body or "").splitlines()
+                     if not ln.lstrip().startswith("<!--")).strip()
+    m = _ASKED_RE.match(text) or _LEAD_RE.match(text)
+    if not m:
+        return []
+    names = [t.strip("`@") for t in re.findall(_LOGIN_TOKEN, m.group(1))]
+    return [n for n in dict.fromkeys(names) if n.lower() not in _NOT_LOGINS | {"and"}]
+
+
+def askable(login: str, viewer: Optional[str] = None) -> bool:
+    from . import comments
+    l = (login or "").lower()
+    return bool(l) and not _is_bot(login) and l != (viewer or "").lower() \
+        and l not in {x.lower() for x in config.AI_ASK_NEVER_LOGINS} \
+        and login not in comments._NON_AUTHOR_LOGINS
+
+
+def targets(st: Dict[str, Any]) -> List[str]:
+    """Whom the pull's sign-off is waiting on: the people last asked, else the authors."""
+    return list(st.get("asked") or st.get("authors") or [])
+
+
+def ask_logins(st: Dict[str, Any], today: Optional[datetime.date] = None) -> List[str]:
+    """targets() less anyone away (config.AWAY)."""
+    return [a for a in targets(st) if not config.away_until(a, today)]
+
+
+def assign_asked(owner: str, repo: str, num: str, logins: List[str],
+                 token: Optional[str]) -> str:
+    """3.1.25: whoever a sign-off ask or reminder names is also assigned, additively; some
+    reviewers watch their assigned pulls, not @-mentions. PRTRIAGE_NO_HANDBACK=1 opts out."""
+    import os
+
+    from . import comments
+    logins = [x for x in logins or [] if not config.away_until(x)]
+    if not logins or os.environ.get("PRTRIAGE_NO_HANDBACK", "").strip():
+        return ""
+    res = comments.add_pr_assignees(owner, repo, num, logins, token)
+    if res.get("ok"):
+        return "  [👤 assigned " + " ".join(f"@{x}" for x in res.get("assigned") or logins) + "]"
+    return f"  [👤 assign failed ({res.get('error', '')})]"
+
+
+def away_of(st: Dict[str, Any], today: Optional[datetime.date] = None) -> List[Tuple[str, str]]:
+    return [(a, u) for a in targets(st) for u in [config.away_until(a, today)] if u]
+
+
+def _day(until: str) -> str:
+    try:
+        d = datetime.date.fromisoformat(until)
+    except ValueError:
+        return until
+    return f"{d:%B} {d.day}"
+
+
 def ask_text(st: Dict[str, Any]) -> str:
-    who = _mentions(st.get("authors") or [])
+    who = _mentions(ask_logins(st))
     lead = f"{who} the backport bot's" if who else "The backport bot's"
     base = f" to `{st['base']}`" if st.get("base") else ""
     out = "If you're out" if st.get("team") else "If the original authors are out"
@@ -590,7 +670,7 @@ _POINTER_RE = re.compile(r"\b(?:Asked|Reminded) .+? on #(\d+) for this pull too"
 
 def sibling_text(st: Dict[str, Any]) -> str:
     sib, login = st["sibling"]
-    who = _mentions(st.get("authors") or [])
+    who = _mentions(ask_logins(st))
     lead = f"{who} #{sib}" if who else f"#{sib}"
     base = f" on `{st['base']}`" if st.get("base") else ""
     return (f"{lead} carried this request too, and it is closed now: `{login}` approved its "
@@ -601,19 +681,39 @@ def sibling_text(st: Dict[str, Any]) -> str:
 
 
 def pointer_text(first: str, kind: str = "asked", st: Optional[Dict[str, Any]] = None) -> str:
-    who = config.PLATFORM_TEAM_AI_REVIEWER if (st or {}).get("team") else "the authors"
+    names = ask_logins(st) if st else []
+    who = (config.PLATFORM_TEAM_AI_REVIEWER if (st or {}).get("team")
+           else " and ".join(names) if names else "the authors")
     return (f"{'Reminded' if kind == 'remind' else 'Asked'} {who} on #{first} for this "
             f"pull too: a person needs to check `{config.AI_CONFLICT_LABEL}`'s resolution here "
             f"before it can forward (approve the pull or comment `LGTM`).")
 
 
 def remind_text(st: Dict[str, Any]) -> str:
-    who = _mentions(st.get("authors") or [])
+    who = _mentions(ask_logins(st))
     lead = f"{who} a" if who else "A"
     return (f"{lead} reminder: this pull still needs a sign-off on the model's conflict "
             f"resolution before it can forward. Please check the resolved files, then approve "
             f"the pull or comment `LGTM`. If you're not the right person, anyone in the "
             f"`product` GitHub org other than the forwarder can sign off.")
+
+
+def reviewer_text(st: Dict[str, Any]) -> str:
+    """3.1.20: the ask to the master change's reviewer while everyone asked is away (modeled
+    on the hand-written ask on #1234)."""
+    m = st.get("master") or {}
+    gone = st.get("away") or []
+    names = " and ".join(f"@{a}" for a, _u in gone) or "the author"
+    until = _day(max(u for _a, u in gone)) if gone else ""
+    authors = " and ".join(f"@{a}" for a in st.get("authors") or [])
+    owner = f"{authors}'s" if authors else "the"
+    ticket = f" for {m['ticket']}" if m.get("ticket") else ""
+    out = (f" {'is' if len(gone) < 2 else 'are'} out until {until}" if until else " is out")
+    base = f" to `{st['base']}`" if st.get("base") else ""
+    return (f"Hi {_mentions(m.get('reviewers') or [])}, you reviewed {owner} master change"
+            f"{ticket}, and {names}{out}. Could you check the AI conflict resolution on its "
+            f"backport{base} (`{config.AI_CONFLICT_LABEL}`)? A person needs to check it "
+            f"before it can forward. If it looks right, approve the pull or comment `LGTM`.")
 
 
 def signed_text(signer: Tuple[str, str, str]) -> str:
@@ -623,7 +723,7 @@ def signed_text(signer: Tuple[str, str, str]) -> str:
 
 
 def rehold_text(st: Dict[str, Any]) -> str:
-    who = _mentions(st.get("authors") or [])
+    who = _mentions(ask_logins(st))
     lead = f"{who} " if who else ""
     if st.get("stale"):
         login, how, _at = st["stale"]
@@ -641,13 +741,41 @@ def waiting_text(st: Dict[str, Any]) -> str:
     rq = st.get("requests") or {}
     asked = rq.get("asked") or {}
     if not asked:
-        return "prtriage asked in a comment"
+        names = ", ".join(f"@{a}" for a in st.get("asked") or [])
+        return f"asked {names} in a comment" if names else "prtriage asked in a comment"
     parts = ["review requested from " + ", ".join(
         f"@{a}" + (f" since {at[:10]}" if at else "") for a, at in asked.items())]
     parts += [f"@{a} commented without approving" for a in rq.get("commented") or []]
     parts += [f"@{actor or '?'} removed the request to @{who}, still held"
               for who, actor in rq.get("removed") or []]
     return "; ".join(parts)
+
+
+def away_line(owner: str, repo: str, st: Dict[str, Any], token: Optional[str]) -> str:
+    """3.1.20: the board row for a pull whose every asked person is away; looks up (once per
+    ticket) who approved the master change and leaves it in st["master"]."""
+    from . import master_reviewer
+    gone = st.get("away") or []
+    who = ", ".join(f"@{a}" for a, _u in gone)
+    until = max(u for _a, u in gone)[5:] if gone else ""
+    head = f"{who} away until {until}: ask the master reviewer"
+    exclude = list(st.get("authors") or []) + [a for a, _u in gone]
+    m = master_reviewer.find(st.get("title"), st.get("body"), exclude, token)
+    st["master"] = m
+    teams = ", ".join(m.get("team_pulls") or [])
+    if m.get("reviewers"):
+        return (f"{head}, {_mentions(m['reviewers'])} (approved {teams}); would ask them "
+                f"here, no reminder to {who}")
+    if not m.get("ticket"):
+        return f"{head}; no LPD ticket in the title to find it, so ask someone by hand"
+    if not m.get("read"):
+        return (f"{head}; couldn't read {m['ticket']}'s master pull, so ask someone by hand "
+                f"(no reminder posted)")
+    if not teams:
+        return (f"{head}; {m['ticket']}'s master pull isn't a forward from a team fork, so "
+                f"ask someone by hand (no reminder posted)")
+    return (f"{head}; nobody approved {m['ticket']}'s master change ({teams}), so ask someone "
+            f"in the `product` org by hand (no reminder posted)")
 
 
 def classify(records: List[Dict[str, Any]], token: Optional[str],
@@ -657,7 +785,7 @@ def classify(records: List[Dict[str, Any]], token: Optional[str],
     out: Dict[str, List[Tuple[str, str, str, Dict[str, Any]]]] = {
         "ask": [], "release": [], "refresh": [], "rehold": [], "waiting": [], "unreadable": [],
         "remind": [], "overdue": [], "landed": [], "replaced": [], "replied": [],
-        "sibling": []}
+        "sibling": [], "away": []}
     seen: set = set()
     for r in records:
         target = ((r.get("_audit") or {}).get("target") or "").strip()
@@ -683,17 +811,27 @@ def classify(records: List[Dict[str, Any]], token: Optional[str],
             out["landed"].append(row)
         elif num in (replaced or {}):
             out["replaced"].append(row)
-        elif not st.get("noticed") and not (st.get("requests") or {}).get("asked"):
-            out["ask"].append(row)
-        elif st.get("replied"):
-            out["replied"].append(row)
-        elif _sibling_done(owner, repo, st, token):
-            out["sibling"].append(row)
-        elif _due(st.get("reminded_at") or st.get("asked_at"), now):
-            out["overdue" if st.get("reminded_at") else "remind"].append(row)
         else:
-            out["waiting"].append(row)
+            kind = _ask_kind(owner, repo, st, token, now)
+            if kind != "replied" and targets(st) and not ask_logins(st, now):
+                st["away"] = away_of(st, now)
+                kind = "away"
+            out[kind].append(row)
     return out
+
+
+def _ask_kind(owner: str, repo: str, st: Dict[str, Any], token: Optional[str],
+              now: Optional[datetime.date]) -> str:
+    if not st.get("noticed") and not (st.get("requests") or {}).get("asked"):
+        return "ask"
+    if st.get("replied"):
+        return "replied"
+    if _sibling_done(owner, repo, st, token):
+        return "sibling"
+    reminded, asked = st.get("reminded_at") or "", st.get("asked_at") or ""
+    if _due(max(reminded, asked), now):
+        return "overdue" if reminded and reminded >= asked else "remind"
+    return "waiting"
 
 
 def _sibling_done(owner: str, repo: str, st: Dict[str, Any], token: Optional[str]) -> bool:
@@ -738,6 +876,7 @@ def board_step(records: List[Dict[str, Any]], token: Optional[str], apply: bool,
     """Print the AI-resolution holds and, on `apply` or a [y/N], ask / release / re-hold."""
     from . import github_writes, comments
     c = classify(records, token, repo_filter, replaced=replaced)
+    c.setdefault("away", [])
     if not any(c.values()):
         return
     builds = {}
@@ -766,16 +905,16 @@ def board_step(records: List[Dict[str, Any]], token: Optional[str], apply: bool,
         print(f"    ↩ #{num}  {why}; would remove `{config.AI_CONFLICT_SIGNOFF_LABEL}` and ask "
               f"again")
     for _o, _r, num, st in c["ask"]:
-        who = _mentions(st.get("authors") or []) or "(no human commit author found)"
+        who = _mentions(ask_logins(st)) or "(no human commit author found)"
         team = f" ({st['team']})" if st.get("team") else ""
         print(f"    → #{num}  would ask {who}{team} to review the resolution")
     for _o, _r, num, st in c["remind"]:
         print(f"    🔔 #{num}  no sign-off since {st['asked_at'][:10]}; would remind "
-              f"{_mentions(st.get('authors') or []) or 'the authors'}")
+              f"{_mentions(ask_logins(st)) or 'the authors'}")
     for _o, _r, num, st in c["sibling"]:
         sib, login = st["sibling"]
         print(f"    ↪ #{num}  #{sib} (same request) is closed with @{login}'s sign-off; would "
-              f"ask {_mentions(st.get('authors') or []) or 'the authors'} here")
+              f"ask {_mentions(ask_logins(st)) or 'the authors'} here")
     for _o, _r, num, st in c["waiting"]:
         print(f"    ⏸  #{num}  awaiting sign-off: {waiting_text(st)}")
     for _o, _r, num, st in c["overdue"]:
@@ -785,6 +924,8 @@ def board_step(records: List[Dict[str, Any]], token: Optional[str], apply: bool,
         login, at, url = st["replied"]
         print(f"    💬 #{num}  @{login} replied {at[:10]}, no reminder: read it"
               + (f" ({url})" if url else ""))
+    for o, r, num, st in c["away"]:
+        print(f"    🏖 #{num}  {away_line(o, r, st, token)}")
     for _o, _r, num, _st in c["replaced"]:
         print(f"    ⏭  #{num}  #{replaced[num]} carries the same ticket on this branch and goes "
               f"forward, no ask")
@@ -800,14 +941,17 @@ def board_step(records: List[Dict[str, Any]], token: Optional[str], apply: bool,
               f"(edited in place, no mentions): "
               + ", ".join(f"#{x[2]}" for x in relayout))
     da_recs = {num: rec for _o, _r, num, _st, rec in reviews}
-    writes = c["release"] + c["refresh"] + c["rehold"] + c["ask"] + c["remind"] + c["sibling"]
+    reask = [row for row in c["away"] if (row[3].get("master") or {}).get("reviewers")]
+    writes = (c["release"] + c["refresh"] + c["rehold"] + c["ask"] + c["remind"] + c["sibling"]
+              + reask)
     if not writes and not reviews and not relayout:
         return
     do = apply
     if not apply and interactive:
         ans = prompt(f"\n   Apply AI-review changes ({len(c['release']) + len(c['refresh'])} "
                      f"release, "
-                     f"{len(c['ask'])} ask, {len(c['remind']) + len(c['sibling'])} remind, "
+                     f"{len(c['ask']) + len(reask)} ask, "
+                     f"{len(c['remind']) + len(c['sibling'])} remind, "
                      f"{len(c['rehold'])} re-hold, {len(reviews)} double-agent review, "
                      f"{len(relayout)} review relayout)? "
                      f"[y/N] ")
@@ -835,31 +979,42 @@ def board_step(records: List[Dict[str, Any]], token: Optional[str], apply: bool,
         rm = comments.remove_pr_label(o, r, num, config.AI_CONFLICT_SIGNOFF_LABEL, token)
         ok = github_writes._comment(token, full(o, r), num, f"{_REHOLD_MARKER}\n{rehold_text(st)}")
         print(f"    ↩ #{num}  " + ("held again" if ok else f"re-hold incomplete ({rm})"))
-    for kind, marker, text in (("ask", _MARKER, ask_text), ("remind", _REMIND_MARKER,
-                                                                remind_text),
-                               ("sibling", _REMIND_MARKER, sibling_text)):
-        for rows in by_authors(c[kind]):
+    for _o, _r, _n, st in reask:
+        st["asked"] = list(st["master"]["reviewers"])
+    for kind, marker, text, rows_of in (
+            ("ask", _MARKER, ask_text, c["ask"]),
+            ("remind", _REMIND_MARKER, remind_text, c["remind"]),
+            ("sibling", _REMIND_MARKER, sibling_text, c["sibling"]),
+            ("reviewer", _MARKER, reviewer_text, reask)):
+        for rows in by_authors(rows_of):
             first = rows[0][2]
             for i, (o, r, num, st) in enumerate(rows):
                 body = (text(st) + group_text([x[2] for x in rows[1:]]) if i == 0
-                        else pointer_text(first, "remind" if kind == "sibling" else kind, st))
+                        else pointer_text(first, "asked" if kind == "reviewer" else
+                                          "remind" if kind == "sibling" else kind, st))
                 body += double_agent.ask_line(
                     da_recs.get(num) or double_agent.cached(num, st.get("head") or ""),
                     st.get("build"))
                 ok = github_writes._comment(token, full(o, r), num, f"{marker}\n{body}")
-                verb = "asked" if kind == "ask" else "reminded"
-                print(f"    {'→' if kind == 'ask' else '🔔'} #{num}  "
+                assigned = ""
+                if ok:
+                    assigned = assign_asked(o, r, num, ask_logins(st), token)
+                verb = "reminded" if kind in ("remind", "sibling") else "asked"
+                print(f"    {'🔔' if verb == 'reminded' else '→'} #{num}  "
                       + ((verb if i == 0 else f"{verb} (pointer to #{first})") if ok
-                         else "couldn't post; ask by hand"))
+                         else "couldn't post; ask by hand") + assigned)
     for o, r, num, st, rec in reviews:
-        mention = None if double_agent.both_pass(rec) else (st.get("authors") or [])
+        mention = None if double_agent.both_pass(rec) else ask_logins(st)
         ok = github_writes._comment(token, full(o, r), num,
                                   double_agent.comment_text(rec, mention, st.get("build")))
+        assigned = ""
         if ok:
             double_agent.ledger(rec, bool(st.get("compile_label")), st.get("build"))
             st.setdefault("da_heads", set()).add(rec["head"])
+            if mention:
+                assigned = assign_asked(o, r, num, mention, token)
         print(f"    🕵 #{num}  " + ("double-agent review posted" if ok
-                                   else "couldn't post the double-agent review"))
+                                   else "couldn't post the double-agent review") + assigned)
     for o, r, num, cid, rec, *build in relayout:
         ok = github_writes._edit_comment(token, full(o, r), cid,
                                        double_agent.comment_text(rec, None, (build or [None])[0]))
@@ -867,7 +1022,7 @@ def board_step(records: List[Dict[str, Any]], token: Optional[str], apply: bool,
                                    else "couldn't update the double-agent review"))
 
 
-_DA_KINDS = ("ask", "remind", "sibling", "waiting", "overdue", "replied", "rehold")
+_DA_KINDS = ("ask", "remind", "sibling", "waiting", "overdue", "replied", "rehold", "away")
 
 
 def double_agent_relayout(c: Dict[str, List[Tuple[str, str, str, Dict[str, Any]]]]
@@ -877,7 +1032,7 @@ def double_agent_relayout(c: Dict[str, List[Tuple[str, str, str, Dict[str, Any]]
     CI's compile state for that head changed since it was posted."""
     out = []
     for k in _DA_KINDS:
-        for o, r, num, st in c[k]:
+        for o, r, num, st in c.get(k, []):
             got = (st.get("da_comments") or {}).get(st.get("head") or "")
             if not got:
                 continue
@@ -904,7 +1059,7 @@ def double_agent_step(c: Dict[str, List[Tuple[str, str, str, Dict[str, Any]]]],
     root = rfc.portal_root()
     if not (root and double_agent.enabled()):
         return []
-    rows = [row for k in _DA_KINDS for row in c[k]
+    rows = [row for k in _DA_KINDS for row in c.get(k, [])
             if row[3].get("head") and row[3].get("open", True)
             and row[3]["head"] not in (row[3].get("da_heads") or set())]
     broken = [row for row in rows if row[3].get("build") == "failed"]
@@ -998,6 +1153,8 @@ def by_authors(rows: List[Tuple[str, str, str, Dict[str, Any]]]
     still carries the marker, so each pull counts as asked."""
     groups: Dict[Tuple[str, ...], List[Tuple[str, str, str, Dict[str, Any]]]] = {}
     for row in rows:
-        key = tuple(sorted(a.lower() for a in row[3].get("authors") or [])) or (row[2],)
+        names = (row[3].get("master") or {}).get("reviewers") if row[3].get("away") \
+            else ask_logins(row[3])
+        key = tuple(sorted(a.lower() for a in names or [])) or (row[2],)
         groups.setdefault(key, []).append(row)
     return [sorted(g, key=lambda x: int(x[2])) for g in groups.values()]

@@ -179,7 +179,7 @@ def _find_latest_verdict_comment(
     page = 1
     while page <= max_pages:
         try:
-            resp = governor.governed(lambda: http_cache.gh_get(
+            resp = governor.governed(lambda: http_cache.cached_get(
                 f"https://api.github.com/repos/{owner}/{repo}/issues/{number}/comments",
                 headers=headers, params={"per_page": 100, "page": page}, timeout=timeout,
             ))
@@ -286,7 +286,7 @@ def _pr_head(owner: str, repo: str, number: str, headers: dict,
              timeout: int) -> Tuple[Optional[str], Optional[str]]:
     """(head sha, head commit's committer date) - best-effort, (None, None) on any failure."""
     try:
-        r = governor.governed(lambda: http_cache.gh_get(
+        r = governor.governed(lambda: http_cache.cached_get(
             f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}",
             headers=headers, timeout=timeout))
         if r.status_code != 200:
@@ -294,7 +294,7 @@ def _pr_head(owner: str, repo: str, number: str, headers: dict,
         sha = ((r.json() or {}).get("head") or {}).get("sha")
         if not sha:
             return None, None
-        r2 = governor.governed(lambda: http_cache.gh_get(
+        r2 = governor.governed(lambda: http_cache.cached_get(
             f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}",
             headers=headers, timeout=timeout))
         if r2.status_code != 200:
@@ -620,6 +620,28 @@ def remove_pr_label(owner: str, repo: str, number, label: str, token: Optional[s
     if resp.status_code in (200, 404):
         return {"ok": True}
     return {"ok": False, "error": f"HTTP {resp.status_code}"}
+
+
+def add_pr_assignees(owner: str, repo: str, number, logins, token: Optional[str],
+                     timeout: int = 30) -> dict:
+    """ADD assignees to a PR, ADDITIVELY. POST /issues/{n}/assignees appends to the existing
+    set (never replaces - so the release-team assignee is preserved). Bots are filtered and
+    the list is de-duped + capped at GitHub's max of 10; GitHub silently ignores any login
+    that isn't assignable. {'ok': bool, 'assigned': [...], 'error': str}. Never raises."""
+    clean = [x for x in dict.fromkeys(logins or [])
+             if x and x.lower() not in _ASSIGN_BOT_LOGINS][:10]
+    if not token or not clean:
+        return {"ok": False, "error": "no token or no assignable logins", "assigned": []}
+    headers = {"Accept": "application/vnd.github+json", "Authorization": f"token {token}"}
+    try:
+        resp = governor.governed(lambda: http_cache.gh_post(
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{number}/assignees",
+            headers=headers, json={"assignees": clean}, timeout=timeout))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"request failed: {exc}", "assigned": []}
+    if resp.status_code in (200, 201):
+        return {"ok": True, "assigned": clean}
+    return {"ok": False, "error": f"HTTP {resp.status_code}", "assigned": []}
 
 
 def resolve_viewer_login(token: str, timeout: int = 30) -> str:

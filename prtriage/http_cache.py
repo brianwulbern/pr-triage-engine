@@ -9,8 +9,9 @@ read: 304 → serve the cached body for free; 200 → GitHub changed, refresh. C
 is GitHub's to keep - we only reuse a body when the server confirms it's unchanged.
 
 Scope (the deliberate slice): a body-or-None conditional GET, wired into
-`get_pull_json` (the most-reused read). Richer call sites that branch on status codes
-keep their direct requests. `PRTRIAGE_NO_GH_CACHE=1` disables it (plain uncached GET).
+`get_pull_json` (the most-reused read). 3.1.28 adds `cached_get`, a drop-in for call
+sites that branch on status codes or paginate (the board's per-pull list reads).
+`PRTRIAGE_NO_GH_CACHE=1` disables both (plain uncached GET).
 """
 from __future__ import annotations
 
@@ -18,11 +19,13 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.structures import CaseInsensitiveDict
 
 from . import governor
 
@@ -156,6 +159,122 @@ def conditional_get_json(
         return body
     log.debug("http_cache: HTTP %s %s", resp.status_code, url)
     return None
+
+
+_STORED_HEADERS = ("Link", "Content-Type", "ETag")
+_MAX_STORED_CHARS = 4 * 1024 * 1024
+
+
+class NotModifiedResponse:
+    """A 200-shaped response rebuilt from the disk cache after GitHub answered 304.
+    `trt_not_modified` tells the governor the request was free."""
+
+    status_code = 200
+    ok = True
+    reason = "OK (revalidated, 304)"
+    trt_not_modified = True
+
+    def __init__(self, url: str, text: str, headers: Any) -> None:
+        self.url = url
+        self.text = text
+        self.headers = headers
+
+    @property
+    def content(self) -> bytes:
+        return self.text.encode("utf-8")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+def _full_url(url: str, params: Any) -> str:
+    if not params:
+        return url
+    try:
+        return requests.Request("GET", url, params=params).prepare().url or url
+    except Exception:  # noqa: BLE001
+        return url + "?" + json.dumps(params, sort_keys=True, default=str)
+
+
+def _resp_entry_path(key: str) -> str:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    return os.path.join(_cache_dir(), "resp", digest + ".json")
+
+
+def _load_resp(key: str) -> Optional[dict]:
+    path = _resp_entry_path(key)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            e = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(e, dict) and e.get("key") == key and e.get("etag")
+            and isinstance(e.get("text"), str)):
+        return None
+    return e
+
+
+def _store_resp(key: str, etag: str, text: str, headers: dict) -> None:
+    if len(text) > _MAX_STORED_CHARS:
+        return
+    path = _resp_entry_path(key)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"key": key, "etag": etag, "text": text, "headers": headers}, fh)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.debug("http_cache: can't write %s: %s", key, exc)
+        _safe_unlink(tmp)
+
+
+def _header(headers: Any, name: str) -> Optional[str]:
+    try:
+        val = headers.get(name) if headers is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+    return val if isinstance(val, str) else None
+
+
+def cached_get(url: str, **kwargs: Any):
+    """gh_get with an ETag revalidation. A 304 comes back as a NotModifiedResponse holding
+    the stored body (free against the hourly quota); a 200 with an ETag refreshes the entry;
+    anything else is returned untouched. A plain gh_get when PRTRIAGE_NO_GH_CACHE is set."""
+    if _disabled():
+        return gh_get(url, **kwargs)
+    headers = dict(kwargs.get("headers") or {})
+    key = "\n".join((_full_url(url, kwargs.get("params")),
+                     headers.get("Accept") or headers.get("accept") or ""))
+    entry = _load_resp(key)
+    if entry is not None:
+        headers["If-None-Match"] = entry["etag"]
+    resp = gh_get(url, **dict(kwargs, headers=headers))
+    status = getattr(resp, "status_code", None)
+    if status == 304 and entry is not None:
+        merged = CaseInsensitiveDict(entry.get("headers") or {})
+        for name, val in (getattr(resp, "headers", None) or {}).items():
+            if isinstance(name, str) and name.lower().startswith("x-ratelimit-"):
+                merged[name] = val
+        try:
+            os.utime(_resp_entry_path(key))
+        except OSError:
+            pass
+        return NotModifiedResponse(getattr(resp, "url", url) or url, entry["text"], merged)
+    if status == 200:
+        etag = _header(getattr(resp, "headers", None), "ETag")
+        text = getattr(resp, "text", None)
+        if etag and isinstance(text, str):
+            keep = {}
+            for name in _STORED_HEADERS:
+                val = _header(resp.headers, name)
+                if val is not None:
+                    keep[name] = val
+            _store_resp(key, etag, text, keep)
+    return resp
 
 
 # 2.66.0 (perf #3, Opus-verified) / 2.67.0 (#3b): a disk store for text fetched at an

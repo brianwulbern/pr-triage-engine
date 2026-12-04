@@ -79,6 +79,9 @@ QUOTA_RESERVE = 100
 QUOTA_MARGIN = 5.0
 QUOTA_MAX_WAIT = 3700.0
 
+QUOTA_PACE_THRESHOLD = 1500
+QUOTA_PACE_CAP = 30.0
+
 
 class GovernorTripped(Exception):
     """Raised by pace() when the secondary rate limit has been persistently hot (>=
@@ -160,6 +163,51 @@ def _quota_reserve() -> int:
         return QUOTA_RESERVE
 
 
+def _quota_pace_threshold() -> int:
+    try:
+        return max(0, int(os.environ.get("PRTRIAGE_GH_QUOTA_PACE_AT", QUOTA_PACE_THRESHOLD)))
+    except ValueError:
+        return QUOTA_PACE_THRESHOLD
+
+
+def quota_spacing_for(remaining: Optional[int], reset_in: Optional[float], *,
+                      reserve: int = QUOTA_RESERVE,
+                      threshold: int = QUOTA_PACE_THRESHOLD,
+                      cap: float = QUOTA_PACE_CAP) -> float:
+    """3.1.28: the minimum seconds between charged GitHub calls so `remaining` lasts the
+    `reset_in` seconds left in the hour. 0.0 above `threshold`, past the reset, at or under
+    the reserve (the quota wait takes over there), or when either number is unknown; never
+    above `cap`."""
+    if remaining is None or reset_in is None or reset_in <= 0 or remaining > threshold:
+        return 0.0
+    if remaining <= reserve:
+        return 0.0
+    return min(cap, reset_in / (remaining - reserve))
+
+
+def _core_reading(headers: Optional[Dict[str, Any]]) -> Optional[tuple]:
+    """(remaining, reset_epoch) from a core-bucket response, else None."""
+    if not headers:
+        return None
+    try:
+        res = headers.get("X-RateLimit-Resource")
+        left = headers.get("X-RateLimit-Remaining")
+        reset = headers.get("X-RateLimit-Reset")
+    except Exception:
+        return None
+    if res is not None and res != "core":
+        return None
+    try:
+        return int(left), float(reset)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_free(resp: Any, status: Optional[int]) -> bool:
+    """A 304 (or the cache's rebuilt 304) did not spend from the hourly quota."""
+    return status == 304 or getattr(resp, "trt_not_modified", None) is True
+
+
 def _announce(text: str) -> None:
     import sys
     print(text, file=sys.stderr, flush=True)
@@ -173,8 +221,10 @@ class GitHubGovernor:
         sleep: Callable[[float], None] = time.sleep,
         baseline: float = BASELINE_SPACING,
         enabled: bool = True,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self._clock = clock
+        self._wall = wall
         self._sleep = sleep
         self._baseline = baseline
         self._enabled = enabled
@@ -196,6 +246,12 @@ class GitHubGovernor:
         self._quota_until = 0.0
         self._quota_waits = 0
         self._announce: Callable[[str], None] = _announce
+        self._core_left: Optional[int] = None
+        self._core_reset: Optional[float] = None
+        self._quota_next = 0.0
+        self._paced_window: Optional[float] = None
+        self._charged = 0
+        self._free = 0
 
     # -- pacing -------------------------------------------------------------
     def pace(self) -> float:
@@ -234,6 +290,10 @@ class GitHubGovernor:
             start = min(max(floor, self._next_allowed), floor + MAX_SPACING)
             # reserve the slot for THIS request; the next caller waits one spacing beyond.
             self._next_allowed = start + self._spacing
+            qs = self._quota_spacing_locked()
+            if qs > 0:
+                start = max(start, self._quota_next)
+                self._quota_next = start + qs
             wait = start - now
         if wait > 0:
             self._sleep(wait)
@@ -248,6 +308,7 @@ class GitHubGovernor:
         status, headers = _resp_parts(resp)
         if status is None:
             return
+        self._note_core(resp, status, headers)
         left = _quota_left(headers)
         if _is_rate_limited(status, headers):
             # 2.238.0: an isolated bucket (code search) cools ONLY itself - no global backoff.
@@ -265,6 +326,48 @@ class GitHubGovernor:
                 self.note_quota_exhausted(_reset_in_seconds(headers), left)
         # 4xx/5xx that aren't throttling: neither reward nor punish (don't narrow on a
         # 404, don't back off on a 500 - those aren't rate signals).
+
+    def _quota_spacing_locked(self) -> float:
+        if self._core_reset is None:
+            return 0.0
+        return quota_spacing_for(self._core_left, self._core_reset - self._wall(),
+                                 reserve=_quota_reserve(), threshold=_quota_pace_threshold())
+
+    def quota_spacing(self) -> float:
+        """3.1.28: the current minimum spacing between charged calls (0.0 when not pacing)."""
+        with self._lock:
+            return self._quota_spacing_locked()
+
+    def _note_core(self, resp: Any, status: int, headers: Optional[Dict[str, Any]]) -> None:
+        """Track the core bucket's remaining and reset. Within one reset window the lowest
+        reading wins (responses can land out of order); a later window replaces it. A free
+        response hands its paced slot back."""
+        reading = _core_reading(headers)
+        free = _is_free(resp, status)
+        announce = None
+        with self._lock:
+            if free:
+                self._free += 1
+            else:
+                self._charged += 1
+            if reading is not None:
+                left, reset = reading
+                if self._core_reset is None or reset > self._core_reset + 1:
+                    self._core_left, self._core_reset = left, reset
+                elif abs(reset - self._core_reset) <= 1:
+                    self._core_left = min(left, self._core_left
+                                          if self._core_left is not None else left)
+            qs = self._quota_spacing_locked()
+            if free and qs > 0:
+                self._quota_next = max(self._clock(), self._quota_next - qs)
+            if qs > 0 and self._paced_window != self._core_reset:
+                self._paced_window = self._core_reset
+                announce = (self._core_left, qs, self._core_reset)
+        if announce:
+            left, qs, reset = announce
+            at = datetime.fromtimestamp(reset).strftime("%H:%M")
+            self._announce(f"🐢 GitHub API quota is down to {left} request(s) this hour; "
+                           f"spacing calls {qs:.1f}s apart so it lasts until the reset at {at}")
 
     def _trip_threshold(self) -> int:
         try:
@@ -345,7 +448,8 @@ class GitHubGovernor:
                 "spacing": round(self._spacing, 3),
                 "baseline": self._baseline,
                 "throttled": (self._spacing > self._baseline or cooling > 0
-                              or self._quota_until > now),
+                              or self._quota_until > now
+                              or self._quota_spacing_locked() > 0),
                 "cooldown_remaining": round(cooling, 2),
                 "clean_streak": self._clean_streak,
                 "rate_limit_hits": self._rate_limit_hits,
@@ -357,6 +461,10 @@ class GitHubGovernor:
                 "resource_hits": dict(self._resource_hits),
                 "quota_waiting": round(max(0.0, self._quota_until - now), 1),
                 "quota_waits": self._quota_waits,
+                "core_remaining": self._core_left,
+                "quota_spacing": round(self._quota_spacing_locked(), 2),
+                "charged": self._charged,
+                "free": self._free,
             }
 
     def describe(self) -> str:
@@ -369,6 +477,9 @@ class GitHubGovernor:
         if s["cooldown_remaining"] > 0:
             bits.append(f"cooling {s['cooldown_remaining']}s")
         bits.append(f"{s['rate_limit_hits']} rate-limit hit(s)")
+        if s["quota_spacing"] > 0:
+            bits.append(f"quota pacing {s['quota_spacing']}s per call "
+                        f"({s['core_remaining']} left)")
         if s["quota_waiting"] > 0:
             bits.append(f"waiting {round(s['quota_waiting'] / 60)} min for the hourly quota")
         if s.get("tripped"):
@@ -390,6 +501,12 @@ class GitHubGovernor:
             self._resource_hits.clear()
             self._quota_until = 0.0
             self._quota_waits = 0
+            self._core_left = None
+            self._core_reset = None
+            self._quota_next = 0.0
+            self._paced_window = None
+            self._charged = 0
+            self._free = 0
 
 
 def _resp_parts(resp: Any):
@@ -664,3 +781,86 @@ def format_secondary_summary(path: Optional[str] = None) -> str:
         ra = s["retry_after"]
         lines.append(f"   Retry-After secs: min {ra['min']} · median {ra['median']} · max {ra['max']}")
     return "\n".join(lines)
+
+
+# -- `prtriage gh-budget`: a pre-board quota check -------------------------------
+BUDGET_CAP_FRACTION = 0.5
+BUDGET_EXIT_SHORT = 3
+
+
+def budget_decision(remaining: int, limit: Optional[int], reset_epoch: float, now: float,
+                    need_prs: int, per_pr: int, reserve: int = QUOTA_RESERVE,
+                    cap_fraction: float = BUDGET_CAP_FRACTION) -> Dict[str, Any]:
+    """{"ok", "need", "usable", "wait"}: whether `remaining` (less the reserve) covers
+    need_prs * per_pr calls, the need capped at cap_fraction of the hourly limit, and when it
+    doesn't, the seconds until the reset (plus a margin)."""
+    need = max(0, need_prs) * max(1, per_pr)
+    if limit:
+        need = min(need, int(limit * cap_fraction))
+    usable = remaining - reserve
+    ok = usable >= need
+    wait = 0.0 if ok else max(0.0, reset_epoch - now) + QUOTA_MARGIN
+    return {"ok": ok, "need": need, "usable": usable, "wait": wait}
+
+
+def _read_core(token: str) -> Optional[Dict[str, Any]]:
+    from . import http_cache
+    try:
+        resp = http_cache.gh_get(
+            "https://api.github.com/rate_limit", timeout=15,
+            headers={"Authorization": f"token {token}",
+                     "Accept": "application/vnd.github+json"})
+        if getattr(resp, "status_code", None) != 200:
+            return None
+        core = ((resp.json() or {}).get("resources") or {}).get("core") or {}
+        return {"remaining": int(core["remaining"]), "limit": int(core.get("limit") or 0),
+                "reset": float(core["reset"])}
+    except Exception:  # noqa: BLE001 - the check is advisory, it fails open
+        return None
+
+
+def run_gh_budget(argv: List[str], *, read_core: Optional[Callable[[str], Any]] = None,
+                  sleep: Callable[[float], None] = time.sleep,
+                  wall: Callable[[], float] = time.time) -> int:
+    """`prtriage gh-budget --need-prs N [--wait]`: print the GitHub core quota and whether it covers
+    a board of N pulls. Exit 0 when it does (or after --wait has waited for the reset), 3 when
+    it doesn't and --wait is off. An unreadable quota prints a note and exits 0."""
+    import argparse
+    p = argparse.ArgumentParser(prog="prtriage gh-budget", description=run_gh_budget.__doc__)
+    p.add_argument("--need-prs", type=int, default=1,
+                   help="pulls the next run may read (default 1)")
+    p.add_argument("--per-pr", type=int, default=None,
+                   help="GitHub calls per pull (default PRTRIAGE_PULLS_CALLS_PER_PR or 35)")
+    p.add_argument("--wait", action="store_true",
+                   help="when short, wait for the hourly reset instead of exiting 3")
+    p.add_argument("--max-wait", type=float, default=QUOTA_MAX_WAIT,
+                   help=f"longest wait in seconds (default {int(QUOTA_MAX_WAIT)})")
+    p.add_argument("--github-token", default=None,
+                   help="GitHub PAT (else PRTRIAGE_GITHUB_TOKEN)")
+    args = p.parse_args(argv)
+    token = args.github_token or os.environ.get("PRTRIAGE_GITHUB_TOKEN")
+    per_pr = args.per_pr
+    if per_pr is None:
+        try:
+            per_pr = max(1, int(os.environ.get("PRTRIAGE_PULLS_CALLS_PER_PR", "35")))
+        except ValueError:
+            per_pr = 35
+    core = (read_core or _read_core)(token) if token else None
+    if not core:
+        print("gh-budget: couldn't read the GitHub quota; going ahead")
+        return 0
+    d = budget_decision(core["remaining"], core.get("limit"), core["reset"], wall(),
+                        args.need_prs, per_pr, _quota_reserve())
+    at = datetime.fromtimestamp(core["reset"]).strftime("%H:%M")
+    head = (f"gh-budget: {core['remaining']}/{core.get('limit') or '?'} GitHub calls left, "
+            f"reset at {at}; {args.need_prs} pull(s) need about {d['need']}")
+    if d["ok"]:
+        print(head + ": enough")
+        return 0
+    if not args.wait:
+        print(head + ": short")
+        return BUDGET_EXIT_SHORT
+    wait = min(d["wait"], max(0.0, args.max_wait))
+    print(head + f": short, waiting {round(wait / 60)} min for the reset", flush=True)
+    sleep(wait)
+    return 0
