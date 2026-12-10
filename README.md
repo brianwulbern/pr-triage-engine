@@ -129,6 +129,37 @@ reliability signal there is: at the same commit, a test that passed and then fai
 one that failed every time reproduced. A pass from a run whose compile gate was red doesn't count,
 since that run never built the code that fails now.
 
+### Moved-only board (`prtriage/moved.py`)
+
+Most open pulls haven't changed since the last board: same head, same CI builds, same sign-off
+state. The moved-only board reuses the board's cache key to split the open pulls three ways:
+unchanged (left off at any age, so a settled red isn't re-read every day), running (something
+changed but the CI test gates haven't finished or haven't been posted), and moved, the only ones
+worth reading now. A test gate that has sat pending for a day counts as moved, not running, so a
+stuck run gets looked at. The GitHub reads and the cache it uses are small stand-ins here
+(`ci_checks.py`, `pulls_cache.py`).
+
+### A git call that can't hang the run (`prtriage/safe_git.py`)
+
+A push runs the repository's hooks, and one slow hook used to stall a whole board. Git runs in
+its own process session, so a timeout stops git and every hook it started, and the caller gets
+exit status 124 with a message rather than an exception or an orphaned process.
+
+### Board log digest (`prtriage/board_digest.py`)
+
+A board run with `--apply` prints a few hundred lines. The digest keeps what a person acts on:
+the board's counts, the pull numbers per section (full lines only for the sections that need
+reading), and the lines that need a decision. Repeated asks, reminders and holds fold into one
+numbered list per kind.
+
+### Missing TypeScript imports (`prtriage/ts_import.py`)
+
+When a backported spec uses a name the original change imported, the fix is one import, placed
+the way the file's author would have: into the existing import from the same module, names in
+order, broken into one name per line (keeping the block's indent) when the joined line would
+pass the formatter's print width. Otherwise it's a new line in path order among the file's
+imports of the same kind.
+
 ## Try the demo
 
 ```bash
@@ -161,6 +192,12 @@ prtriage/
   run_reconciliation.py  cross-run reconciliation of a pull's re-runs
   build_transition.py  a build's tests split by outcome
   github_writes.py     the comment write the sign-off hold uses
+  moved.py             the moved-only board: moved, running, or unchanged
+  ci_checks.py         the CI reads the moved-only board needs (condensed)
+  pulls_cache.py       the board's per-pull record cache (condensed)
+  safe_git.py          a git call that stops itself and its hooks on a timeout
+  board_digest.py      boils a board run's log down to what a person acts on
+  ts_import.py         adds a missing TypeScript import in the file's own style
   config.py            tunables
   mocks.py             synthetic history + in-memory GitHub
 demo.py                end-to-end demo
