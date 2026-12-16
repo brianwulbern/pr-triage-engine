@@ -160,6 +160,14 @@ order, broken into one name per line (keeping the block's indent) when the joine
 pass the formatter's print width. Otherwise it's a new line in path order among the file's
 imports of the same kind.
 
+### Changed specs that never ran (`prtriage/spec_coverage.py`)
+
+A green run says nothing about a test it never started. CI can skip Playwright for a pull, or run
+it without the spec the pull changes, and either way the result reads green. This compares the
+specs a pull adds, edits or renames with the specs that reached a result in any of its builds, and
+names the ones that didn't run. When a build doesn't say which specs it ran, it reports nothing
+rather than guess.
+
 ## Try the demo
 
 ```bash
@@ -198,6 +206,7 @@ prtriage/
   safe_git.py          a git call that stops itself and its hooks on a timeout
   board_digest.py      boils a board run's log down to what a person acts on
   ts_import.py         adds a missing TypeScript import in the file's own style
+  spec_coverage.py     names the changed Playwright specs no CI build ran
   config.py            tunables
   mocks.py             synthetic history + in-memory GitHub
 demo.py                end-to-end demo
